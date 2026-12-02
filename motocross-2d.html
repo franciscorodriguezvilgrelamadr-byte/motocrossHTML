@@ -1,0 +1,904 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Motocross</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,"Segoe UI",Arial,sans-serif;}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none;}
+  #touch{position:fixed;left:0;right:0;bottom:0;display:none;justify-content:space-between;padding:18px;pointer-events:none;}
+  #touch .grp{display:flex;gap:14px;}
+  #touch button{pointer-events:auto;width:76px;height:76px;border-radius:50%;border:2px solid rgba(255,255,255,.7);
+    background:rgba(0,0,0,.35);color:#fff;font-size:17px;font-weight:800;touch-action:none;user-select:none;-webkit-user-select:none;}
+  #touch button.on{background:rgba(255,122,0,.7);}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="touch">
+  <div class="grp"><button data-k="T_lean-">◀</button><button data-k="T_lean+">▶</button></div>
+  <div class="grp"><button data-k="T_brake">FRENO</button><button data-k="T_gas">GAS</button></div>
+</div>
+<script>
+'use strict';
+(() => {
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+}
+addEventListener('resize', resize); resize();
+
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+function hash(i) { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+
+/* =====================================================================
+   CIRCUITO: puntos de control (x, altura) que luego se suavizan
+   ===================================================================== */
+const ctrl = [[0, 0]];
+let cx = 0;
+const checkpoints = [160];   // x donde reapareces
+const bales = [];            // pacas de paja decorativas
+const pt = (dx, h) => { cx += dx; ctrl.push([cx, h]); };
+const flat = len => pt(len, 0);
+const cp = () => checkpoints.push(cx + 60);
+// rampa de salida, hueco y rampa de caída
+function jump(up, h, gap, landUp, landH, landDown) {
+  pt(up, h); pt(16, h + 1); pt(30, 0); pt(gap, 0); pt(landUp, landH); pt(landDown, 0);
+}
+
+flat(700); bales.push(560);
+for (let i = 0; i < 3; i++) { pt(90, 16); pt(90, 0); }        // lomas suaves
+cp(); flat(450);
+jump(220, 55, 150, 60, 45, 240);                               // salto 1
+flat(260); bales.push(cx - 130);
+pt(200, 70); pt(320, 70); pt(200, 0);                          // mesa
+flat(250);
+for (let i = 0; i < 6; i++) { pt(55, 20); pt(55, 0); }         // whoops
+cp(); flat(550);
+jump(260, 90, 220, 110, 80, 300);                               // doble grande
+flat(300); bales.push(cx - 150);
+cp(); flat(250);
+pt(450, 170); pt(200, 170); pt(520, 0);                        // colina
+flat(200);
+for (let i = 0; i < 2; i++) { pt(140, 40); pt(140, 0); }       // lomas grandes
+cp(); flat(600);
+jump(280, 105, 240, 130, 95, 330);                              // gran salto
+flat(300); bales.push(cx - 120);
+for (let i = 0; i < 3; i++) jump(120, 35, 70, 40, 30, 130);    // sección rítmica
+cp(); flat(400);
+pt(400, 150); pt(260, 150); pt(40, 60); pt(320, 0);            // plataforma con caída
+flat(150);
+for (let i = 0; i < 8; i++) { pt(50, 22); pt(50, 0); }         // whoops largos
+cp(); flat(750);
+jump(300, 120, 280, 150, 110, 380);                             // triple final
+flat(300);
+const FINISH_X = cx + 100;
+flat(900);
+
+const STEP = 4;
+const N = Math.ceil(cx / STEP) + 2;
+const hs = new Float32Array(N);
+{
+  let k = 0;
+  for (let i = 0; i < N; i++) {
+    const x = i * STEP;
+    while (k < ctrl.length - 2 && ctrl[k + 1][0] < x) k++;
+    const [x0, h0] = ctrl[k], [x1, h1] = ctrl[Math.min(k + 1, ctrl.length - 1)];
+    const t = x1 > x0 ? clamp((x - x0) / (x1 - x0), 0, 1) : 0;
+    hs[i] = h0 + (h1 - h0) * t;
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    const o = hs.slice();
+    for (let i = 2; i < N - 2; i++) hs[i] = (o[i - 2] + o[i - 1] + o[i] + o[i + 1] + o[i + 2]) / 5;
+  }
+}
+const TRACK_END = (N - 1) * STEP;
+function groundH(x) {
+  if (x < 0) return hs[0] + (-x) * 1.5;                       // muro al inicio
+  if (x >= TRACK_END) return hs[N - 1] + (x - TRACK_END) * 1.5; // muro al final
+  const f = x / STEP, i = Math.floor(f), t = f - i;
+  return hs[i] + (hs[i + 1] - hs[i]) * t;
+}
+const groundY = x => -groundH(x);                 // y crece hacia abajo
+const slope = x => (groundY(x + 2) - groundY(x - 2)) / 4;
+function groundFrame(x) {
+  const s = slope(x), l = Math.hypot(1, s);
+  return { gy: groundY(x), l, nx: s / l, ny: -1 / l, tx: 1 / l, ty: s / l };
+}
+
+/* =====================================================================
+   MOTO (cuerpo rígido + 2 ruedas con suspensión)
+   ===================================================================== */
+const G = 1000;          // gravedad (px/s²)
+const SUSP = 12;         // recorrido de suspensión (px)
+const KS = 110, KD = 9;  // muelle y amortiguador
+const ENGINE = 950, VMAX = 980, BRAKE = 900, MU = 2.0;
+const I_INV = 1 / 650;   // inercia inversa
+const bike = {
+  x: 0, y: 0, vx: 0, vy: 0, a: 0, w: 0,
+  wheels: [
+    { ax: -32, ay: 14, r: 17, comp: 0, spin: 0, spinV: 0, ground: false, drive: true },
+    { ax: 34, ay: 14, r: 17, comp: 0, spin: 0, spinV: 0, ground: false, drive: false },
+  ],
+};
+// puntos del chasis que chocan con el suelo
+const BODY_PTS = [[0, 14], [-50, -18], [44, -8], [17, -32]];
+
+function toWorld(lx, ly) {
+  const c = Math.cos(bike.a), s = Math.sin(bike.a);
+  return [bike.x + lx * c - ly * s, bike.y + lx * s + ly * c];
+}
+function applyImpulse(rpx, rpy, jx, jy, tq = 1) {
+  bike.vx += jx; bike.vy += jy; bike.w += (rpx * jy - rpy * jx) * I_INV * tq;
+}
+// contacto duro de un punto (radio r) con el suelo
+function solveHard(px, py, r, mu, e = 0) {
+  const f = groundFrame(px);
+  const dist = (f.gy - py) / f.l;
+  const pen = r - dist;
+  if (pen <= 0) return false;
+  const cxp = px - f.nx * dist, cyp = py - f.ny * dist;
+  const rpx = cxp - bike.x, rpy = cyp - bike.y;
+  bike.x += f.nx * pen * 0.8; bike.y += f.ny * pen * 0.8;
+  const vpx = bike.vx - bike.w * rpy, vpy = bike.vy + bike.w * rpx;
+  const vn = vpx * f.nx + vpy * f.ny;
+  if (vn < 0) {
+    const rn = rpx * f.ny - rpy * f.nx;
+    const j = -(1 + e) * vn / (1 + rn * rn * I_INV);
+    applyImpulse(rpx, rpy, f.nx * j, f.ny * j);
+    if (mu > 0) {
+      const vt = (bike.vx - bike.w * rpy) * f.tx + (bike.vy + bike.w * rpx) * f.ty;
+      const rt = rpx * f.ty - rpy * f.tx;
+      const jt = clamp(-vt / (1 + rt * rt * I_INV), -mu * j, mu * j);
+      applyImpulse(rpx, rpy, f.tx * jt, f.ty * jt);
+    }
+  }
+  return true;
+}
+
+/* =====================================================================
+   PILOTO
+   ===================================================================== */
+const PEG = [-6, 6], BAR = [17, -31];
+const rider = { on: true, lean: 0, x: 0, y: 0, vx: 0, vy: 0, a: 0, w: 0 };
+function ik(a, b, l1, l2, sgn) {
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  let d = Math.hypot(dx, dy) || 0.001;
+  const ux = dx / d, uy = dy / d;
+  d = Math.min(d, l1 + l2 - 0.01);
+  const p = (l1 * l1 - l2 * l2 + d * d) / (2 * d);
+  const h = Math.sqrt(Math.max(0, l1 * l1 - p * p));
+  return [a[0] + ux * p - sgn * uy * h, a[1] + uy * p + sgn * ux * h];
+}
+// postura sobre la moto; lean: -1 atrás, +1 adelante
+function riderPose(lean) {
+  const back = Math.min(0, lean), fwd = Math.max(0, lean);
+  const hip = [-13 + back * 6 + fwd * 6, -24 + fwd * 1];
+  const shoulder = [hip[0] + 11 + fwd * 6 + back * 1, hip[1] - 19 + fwd * 3];
+  const head = [shoulder[0] + 6, shoulder[1] - 9];
+  return {
+    hip, shoulder, head, foot: PEG, hand: BAR,
+    knee: ik(hip, PEG, 17, 17, -1),
+    elbow: ik(shoulder, BAR, 16, 16, 1),
+  };
+}
+// postura encogida al caerse (relativa al centro del cuerpo)
+const RAG_POSE = {
+  hip: [-4, 4], knee: [8, 8], foot: [2, 16], shoulder: [-2, -14],
+  elbow: [8, -6], hand: [14, -2], head: [2, -24],
+};
+
+/* =====================================================================
+   ESTADO DEL JUEGO
+   ===================================================================== */
+let state = 'menu';      // menu | count | play | pause | finish
+let countT = 0, raceTime = 0, crashT = 0, cpIdx = 0, shake = 0;
+let airT = 0, airRot = 0;
+let best = null;
+try { const v = parseFloat(localStorage.getItem('mx_best')); if (v > 0) best = v; } catch (e) {}
+let newRecord = false;
+const popups = [];
+function popup(text, col = '#fff') { popups.push({ text, col, t: 0 }); }
+
+function placeBike(x) {
+  bike.x = x; bike.a = Math.atan(slope(x));
+  bike.y = groundY(x) - 33;
+  bike.vx = bike.vy = bike.w = 0;
+  for (const wh of bike.wheels) { wh.comp = 0; wh.spinV = 0; wh.ground = false; }
+  rider.on = true; rider.lean = 0;
+  crashT = 0; airT = 0; airRot = 0;
+}
+function resetRace() {
+  cpIdx = 0; raceTime = 0; newRecord = false;
+  placeBike(checkpoints[0]);
+  popups.length = 0; parts.length = 0;
+}
+function respawn() { placeBike(checkpoints[cpIdx]); }
+function crash() {
+  if (!rider.on) return;
+  rider.on = false;
+  const p = riderPose(rider.lean);
+  const [hx, hy] = toWorld(p.hip[0] + 4, p.hip[1] - 8);
+  Object.assign(rider, {
+    x: hx, y: hy, vx: bike.vx * 0.9, vy: bike.vy - 150, a: bike.a,
+    w: (Math.random() < 0.5 ? -1 : 1) * (3 + Math.random() * 3),
+  });
+  crashT = 0; shake = 7;
+  popup('¡Te caíste!', '#ff6b6b');
+}
+
+/* =====================================================================
+   ENTRADA
+   ===================================================================== */
+const keys = {};
+function readInput() {
+  const k = keys;
+  return {
+    gas: !!(k.ArrowUp || k.KeyW || k.T_gas),
+    brake: !!(k.ArrowDown || k.KeyS || k.T_brake),
+    lean: ((k.ArrowRight || k.KeyD || k['T_lean+']) ? 1 : 0) - ((k.ArrowLeft || k.KeyA || k['T_lean-']) ? 1 : 0),
+    hold: false,
+  };
+}
+function startRace() { resetRace(); state = 'count'; countT = 3; }
+function onPress(code) {
+  if (code === 'KeyM') { muted = !muted; return; }
+  if (state === 'menu' || state === 'finish') {
+    if (code === 'Space' || code === 'Enter' || code === 'KeyR') startRace();
+  } else if (state === 'play' || state === 'count') {
+    if (code === 'KeyR' && state === 'play') respawn();
+    if (code === 'Enter') startRace();
+    if (code === 'Escape' || code === 'KeyP') state = 'pause';
+  } else if (state === 'pause') {
+    if (code === 'Escape' || code === 'KeyP' || code === 'Space') state = 'play';
+  }
+}
+addEventListener('keydown', e => {
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+  initAudio();
+  if (!e.repeat) onPress(e.code);
+  keys[e.code] = true;
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+if (isTouch) document.getElementById('touch').style.display = 'flex';
+for (const btn of document.querySelectorAll('#touch button')) {
+  const k = btn.dataset.k;
+  const on = e => { e.preventDefault(); keys[k] = true; btn.classList.add('on'); initAudio(); };
+  const off = e => { e.preventDefault(); keys[k] = false; btn.classList.remove('on'); };
+  btn.addEventListener('pointerdown', on);
+  btn.addEventListener('pointerup', off);
+  btn.addEventListener('pointerleave', off);
+  btn.addEventListener('pointercancel', off);
+}
+cv.addEventListener('pointerdown', () => {
+  initAudio();
+  if (state === 'menu' || state === 'finish') startRace();
+  else if (state === 'pause') state = 'play';
+});
+
+/* =====================================================================
+   SONIDO DEL MOTOR (Web Audio)
+   ===================================================================== */
+let actx = null, eng = null, muted = false, rpm = 0;
+function initAudio() {
+  if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
+  try {
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    const o1 = actx.createOscillator(); o1.type = 'sawtooth';
+    const o2 = actx.createOscillator(); o2.type = 'square';
+    const f = actx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 700;
+    const g = actx.createGain(); g.gain.value = 0;
+    o1.connect(f); o2.connect(f); f.connect(g); g.connect(actx.destination);
+    o1.start(); o2.start();
+    eng = { o1, o2, f, g };
+  } catch (e) { actx = null; }
+}
+function updateAudio(d, ci) {
+  const sp = Math.min(1, Math.hypot(bike.vx, bike.vy) / VMAX);
+  const grounded = bike.wheels[0].ground;
+  const target = ci.gas ? (grounded ? 0.35 + 0.65 * sp : 1) : 0.12 + 0.35 * sp;
+  rpm += (target - rpm) * Math.min(1, d * (ci.gas ? 5 : 2.5));
+  if (!eng) return;
+  const t = actx.currentTime;
+  const fr = 42 + rpm * 120 + Math.sin(t * 50) * 2;
+  const live = rider.on && state !== 'menu' && state !== 'pause';
+  eng.o1.frequency.setTargetAtTime(fr, t, 0.03);
+  eng.o2.frequency.setTargetAtTime(fr * 0.5, t, 0.03);
+  eng.f.frequency.setTargetAtTime(400 + rpm * 1600, t, 0.05);
+  eng.g.gain.setTargetAtTime(muted || !live ? 0 : 0.025 + rpm * 0.035, t, 0.08);
+}
+
+/* =====================================================================
+   PARTÍCULAS (polvo)
+   ===================================================================== */
+const parts = [];
+function addPart(x, y, vx, vy, life, size, col) {
+  if (parts.length > 300) parts.shift();
+  parts.push({ x, y, vx, vy, life, max: life, size, col });
+}
+function dust(x, y, vt) {
+  addPart(x, y - 2, -vt * 0.15 + (Math.random() - 0.5) * 60, -40 - Math.random() * 80,
+    0.6 + Math.random() * 0.5, 3 + Math.random() * 4, Math.random() < 0.5 ? '176,128,84' : '150,105,66');
+}
+function landDust(x, y, s) {
+  const n = Math.min(20, 6 + (s / 50) | 0);
+  for (let i = 0; i < n; i++)
+    addPart(x, y - 2, (Math.random() - 0.5) * 320, -Math.random() * 160,
+      0.5 + Math.random() * 0.6, 4 + Math.random() * 6, '176,128,84');
+}
+function updateParts(d) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.life -= d;
+    if (p.life <= 0) { parts.splice(i, 1); continue; }
+    p.vy += 120 * d; p.vx *= Math.pow(0.3, d);
+    p.x += p.vx * d; p.y += p.vy * d;
+  }
+}
+
+/* =====================================================================
+   FÍSICA
+   ===================================================================== */
+let lastInput = { gas: false, brake: false, lean: 0, hold: true };
+function step(dt) {
+  let ci;
+  if (state === 'play' && rider.on) ci = readInput();
+  else ci = { gas: false, brake: false, lean: 0, hold: state !== 'play' };
+  lastInput = ci;
+
+  const b = bike;
+  b.vy += G * dt;
+  let grounded = 0;
+
+  for (const wh of b.wheels) {
+    const [Ax, Ay] = toWorld(wh.ax, wh.ay);
+    const f = groundFrame(Ax);
+    const dist = (f.gy - Ay) / f.l;
+    const c = wh.r - dist;
+    const was = wh.ground;
+    if (c <= 0) {
+      wh.ground = false;
+      wh.comp += (0 - wh.comp) * Math.min(1, dt * 12);
+      wh.spinV *= Math.pow(0.6, dt);
+      if (wh.drive && ci.gas) wh.spinV = Math.min(wh.spinV + 80 * dt, 70);
+      wh.spin += wh.spinV * dt;
+      continue;
+    }
+    wh.ground = true; grounded++;
+    const px = Ax - f.nx * dist, py = Ay - f.ny * dist;
+    const rpx = px - b.x, rpy = py - b.y;
+    const vpx = b.vx - b.w * rpy, vpy = b.vy + b.w * rpx;
+    const vn = vpx * f.nx + vpy * f.ny, vt = vpx * f.tx + vpy * f.ty;
+    if (!was && vn < -320) landDust(px, py, -vn);
+
+    // suspensión (muelle + amortiguador)
+    const cc = Math.min(c, SUSP);
+    const Fn = Math.max(0, KS * cc - KD * vn);
+    b.vx += f.nx * Fn * dt; b.vy += f.ny * Fn * dt;
+    b.w += (rpx * f.ny * Fn - rpy * f.nx * Fn) * I_INV * dt;
+    // tope de suspensión: contacto duro
+    if (c > SUSP) solveHard(Ax, Ay, wh.r - SUSP, 0);
+
+    // tracción, freno y rodadura
+    const N = Math.max(Fn, 350);
+    let Ft = -vt * 0.04;
+    const vr = Math.max(0, vt) / VMAX;
+    if (wh.drive && ci.gas) Ft += Math.min(ENGINE * Math.max(0, 1 - vr * vr), MU * N);
+    if (ci.brake) {
+      if (vt > 25) Ft -= Math.min(BRAKE, MU * N) * 0.5;
+      else if (wh.drive && vt > -200) Ft -= Math.min(450, MU * N);  // marcha atrás
+    }
+    if (ci.hold) Ft -= clamp(vt * 3, -MU * N, MU * N);
+    b.vx += f.tx * Ft * dt; b.vy += f.ty * Ft * dt;
+    b.w += (rpx * f.ty * Ft - rpy * f.tx * Ft) * I_INV * dt * 0.45;
+
+    wh.comp = cc;
+    wh.spinV = vt / wh.r;
+    if (wh.drive && ci.gas && vt < 300) wh.spinV += 8;
+    wh.spin += wh.spinV * dt;
+    if (wh.drive && ci.gas && Math.random() < dt * 45) dust(px, py, vt);
+  }
+
+  // el chasis también choca
+  for (const [lx, ly] of BODY_PTS) { const [px, py] = toWorld(lx, ly); solveHard(px, py, 3, 0.6); }
+
+  // ¿la cabeza o el cuerpo del piloto tocan el suelo?
+  if (rider.on) {
+    const p = riderPose(rider.lean);
+    for (const [q, r] of [[p.head, 9], [p.shoulder, 6], [p.hip, 5]]) {
+      const [px, py] = toWorld(q[0], q[1]);
+      const f = groundFrame(px);
+      if ((f.gy - py) / f.l < r) { crash(); break; }
+    }
+  }
+
+  // inclinarse: control en el aire y en el suelo
+  const air = grounded === 0;
+  b.w += ci.lean * (air ? 10 : 16) * dt;
+  b.w = clamp(b.w, -8, 8);
+  b.w *= air ? (1 - 0.3 * dt) : (1 - 1.5 * dt);
+  b.vx *= 1 - 0.02 * dt;
+
+  b.x += b.vx * dt; b.y += b.vy * dt; b.a += b.w * dt;
+
+  // trucos: vueltas en el aire
+  if (air) { airT += dt; airRot += b.w * dt; }
+  else {
+    if (airT > 0.25 && rider.on) {
+      const flips = Math.floor((Math.abs(airRot) + 0.7) / (Math.PI * 2));
+      if (flips >= 1) popup((airRot < 0 ? '¡Backflip!' : '¡Frontflip!') + (flips > 1 ? ' x' + flips : ''), '#7cf');
+      else if (airT > 1.0) popup('¡Gran salto! ' + airT.toFixed(1) + ' s', '#ffd84a');
+    }
+    airT = 0; airRot = 0;
+  }
+
+  // postura del piloto
+  const leanTarget = ci.lean + (ci.gas ? -0.2 : 0) + (ci.brake ? 0.2 : 0);
+  rider.lean += (clamp(leanTarget, -1, 1) - rider.lean) * Math.min(1, dt * 8);
+
+  // piloto caído (ragdoll simple)
+  if (!rider.on) {
+    rider.vy += G * dt;
+    rider.x += rider.vx * dt; rider.y += rider.vy * dt; rider.a += rider.w * dt;
+    const gy = groundY(rider.x);
+    if (rider.y > gy - 13) {
+      rider.y = gy - 13;
+      if (rider.vy > 0) rider.vy *= -0.3;
+      rider.vx *= Math.pow(0.2, dt);
+      rider.w += (rider.vx / 13 - rider.w) * Math.min(1, dt * 6);
+    }
+    crashT += dt;
+    if (crashT > 2.2 && state === 'play') respawn();
+  }
+
+  // carrera
+  if (state === 'play') {
+    raceTime += dt;
+    while (rider.on && cpIdx < checkpoints.length - 1 && b.x > checkpoints[cpIdx + 1]) {
+      cpIdx++; popup('Punto de control', '#ffd84a');
+    }
+    if (rider.on && b.x > FINISH_X) {
+      state = 'finish';
+      if (best === null || raceTime < best) {
+        newRecord = true; best = raceTime;
+        try { localStorage.setItem('mx_best', String(best)); } catch (e) {}
+      } else newRecord = false;
+    }
+  }
+}
+
+/* =====================================================================
+   CÁMARA
+   ===================================================================== */
+const cam = { x: 0, y: 0, z: 1 };
+let zoomMul = 1;
+function updateCamera(d, snap) {
+  const tx = bike.x + clamp(bike.vx * 0.3, -120, 240);
+  const ty = bike.y - 40 + clamp(bike.vy * 0.08, -60, 80);
+  const base = Math.max(0.2, Math.min(H / 560, W / 760));
+  const sp = Math.min(1, Math.hypot(bike.vx, bike.vy) / VMAX);
+  const tz = base * (1 - 0.18 * sp) * zoomMul;
+  if (snap) { cam.x = tx; cam.y = ty; cam.z = tz; return; }
+  cam.x += (tx - cam.x) * Math.min(1, d * 4);
+  cam.y += (ty - cam.y) * Math.min(1, d * 3);
+  cam.z += (tz - cam.z) * Math.min(1, d * 1.5);
+}
+
+/* =====================================================================
+   DIBUJO
+   ===================================================================== */
+function rr(x, y, w, h, r) {
+  ctx.beginPath(); ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function poly(pts, col) {
+  ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.closePath(); ctx.fill();
+}
+function limb(a, b, w, col) {
+  ctx.strokeStyle = col; ctx.lineWidth = w;
+  ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+}
+const mix = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t)];
+
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#3f98e0'); g.addColorStop(0.7, '#bfe3fa'); g.addColorStop(1, '#e8f5fd');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // sol
+  const sx = W * 0.82, sy = H * 0.16;
+  const sg = ctx.createRadialGradient(sx, sy, 10, sx, sy, 110);
+  sg.addColorStop(0, 'rgba(255,250,210,1)'); sg.addColorStop(0.3, 'rgba(255,245,190,0.6)'); sg.addColorStop(1, 'rgba(255,245,190,0)');
+  ctx.fillStyle = sg; ctx.fillRect(sx - 110, sy - 110, 220, 220);
+  // nubes
+  const span = W + 500;
+  for (let i = 0; i < 7; i++) {
+    let x = i * 330 + hash(i) * 200 - cam.x * 0.05;
+    x = ((x % span) + span) % span - 250;
+    const y = 50 + hash(i + 10) * H * 0.22, s = 0.7 + hash(i + 20) * 0.8;
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.beginPath();
+    ctx.ellipse(x, y, 60 * s, 20 * s, 0, 0, 7);
+    ctx.ellipse(x - 35 * s, y + 6 * s, 35 * s, 14 * s, 0, 0, 7);
+    ctx.ellipse(x + 30 * s, y - 8 * s, 38 * s, 20 * s, 0, 0, 7);
+    ctx.fill();
+  }
+  // capas con paralaje
+  const z = cam.z;
+  function layer(p, worldY, col, hf, trees) {
+    const baseY = H / 2 + (worldY - cam.y) * z * p;
+    const k = z * (0.45 + 0.55 * p);
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(0, H);
+    for (let sx = 0; sx <= W + 10; sx += 10) {
+      const u = (sx - W / 2) / k + cam.x * p;
+      ctx.lineTo(sx, baseY - hf(u) * k);
+    }
+    ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+    if (trees) {
+      const u0 = (0 - W / 2) / k + cam.x * p, u1 = (W - W / 2) / k + cam.x * p;
+      ctx.fillStyle = trees;
+      for (let i = Math.floor(u0 / 70); i <= u1 / 70; i++) {
+        if (hash(i * 3.1) < 0.45) continue;
+        const u = i * 70 + hash(i) * 40, th = 26 + hash(i + 5) * 22;
+        const x = (u - cam.x * p) * k + W / 2, y = baseY - hf(u) * k + 3;
+        ctx.beginPath(); ctx.moveTo(x - th * 0.32 * k, y); ctx.lineTo(x, y - th * k); ctx.lineTo(x + th * 0.32 * k, y); ctx.fill();
+      }
+    }
+  }
+  layer(0.12, 150, '#9cb7d1', u => 190 + 90 * Math.sin(u * 0.004) + 50 * Math.sin(u * 0.011 + 1) + 18 * Math.sin(u * 0.03));
+  layer(0.3, 120, '#85b866', u => 80 + 40 * Math.sin(u * 0.007 + 2) + 18 * Math.sin(u * 0.021), '#4f8a3c');
+  layer(0.55, 90, '#6aa24f', u => 40 + 18 * Math.sin(u * 0.012 + 4) + 8 * Math.sin(u * 0.04), '#3d7330');
+}
+
+function surfPath(x0, x1, off) {
+  ctx.beginPath();
+  ctx.moveTo(x0, groundY(x0) + off);
+  for (let x = x0 + 6; x <= x1 + 6; x += 6) ctx.lineTo(x, groundY(x) + off);
+}
+function drawTerrain(x0, x1, yb) {
+  ctx.beginPath(); ctx.moveTo(x0, yb);
+  for (let x = x0; x <= x1 + 6; x += 6) ctx.lineTo(x, groundY(x));
+  ctx.lineTo(x1 + 6, yb); ctx.closePath();
+  const g = ctx.createLinearGradient(0, cam.y - 100, 0, yb);
+  g.addColorStop(0, '#8a5630'); g.addColorStop(1, '#4e2e15');
+  ctx.fillStyle = g; ctx.fill();
+  ctx.save(); ctx.clip();
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgba(60,32,12,0.35)'; ctx.lineWidth = 26; surfPath(x0, x1, 50); ctx.stroke();
+  ctx.strokeStyle = '#a86c3c'; ctx.lineWidth = 22; surfPath(x0, x1, 0); ctx.stroke();
+  ctx.strokeStyle = '#c48a55'; ctx.lineWidth = 6; surfPath(x0, x1, 0); ctx.stroke();
+  // piedritas
+  for (let i = Math.floor(x0 / 14); i <= x1 / 14; i++) {
+    const h1 = hash(i);
+    if (h1 > 0.6) continue;
+    const x = i * 14 + h1 * 9, y = groundY(x) + 14 + hash(i + 99) * 90;
+    ctx.fillStyle = hash(i + 7) < 0.5 ? '#5e3a1c' : '#a2724a';
+    ctx.beginPath(); ctx.ellipse(x, y, 1.5 + hash(i + 3) * 3, 1 + hash(i + 4) * 2, 0, 0, 7); ctx.fill();
+  }
+  ctx.restore();
+  // surcos de la pista
+  ctx.strokeStyle = 'rgba(90,52,24,0.5)'; ctx.lineWidth = 1.5; surfPath(x0, x1, 4); ctx.stroke();
+}
+
+function banner(x, h, text, check) {
+  const gy1 = groundY(x - 70), gy2 = groundY(x + 70);
+  const top = Math.min(gy1, gy2) - h;
+  ctx.fillStyle = '#ddd';
+  ctx.fillRect(x - 73, top, 6, gy1 - top); ctx.fillRect(x + 67, top, 6, gy2 - top);
+  if (check) {
+    for (let i = 0; i < 14; i++) for (let j = 0; j < 3; j++) {
+      ctx.fillStyle = (i + j) % 2 ? '#111' : '#fff';
+      ctx.fillRect(x - 70 + i * 10, top + j * 9, 10, 9);
+    }
+  } else { ctx.fillStyle = '#ff7a00'; ctx.fillRect(x - 70, top, 140, 27); }
+  ctx.fillStyle = check ? '#ff2d2d' : '#fff';
+  ctx.font = 'bold 18px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  if (check) { ctx.fillStyle = '#ffde00'; ctx.fillRect(x - 32, top + 3, 64, 21); ctx.fillStyle = '#111'; }
+  ctx.fillText(text, x, top + 14);
+}
+function drawDecor(x0, x1) {
+  // pacas de paja
+  for (const bx of bales) {
+    if (bx < x0 - 60 || bx > x1 + 60) continue;
+    for (let i = 0; i < 3; i++) {
+      const x = bx + (i - 1) * 30 + (i === 2 ? 0 : 0), y = groundY(x);
+      ctx.fillStyle = '#d9b14a'; rr(x - 15, y - 18, 30, 19, 3); ctx.fill();
+      ctx.strokeStyle = '#a88328'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x - 13, y - 12); ctx.lineTo(x + 13, y - 12); ctx.moveTo(x - 13, y - 6); ctx.lineTo(x + 13, y - 6); ctx.stroke();
+    }
+    const y = groundY(bx);
+    ctx.fillStyle = '#e3bf58'; rr(bx - 15, y - 36, 30, 19, 3); ctx.fill();
+  }
+  // banderas de control
+  for (let i = 1; i < checkpoints.length; i++) {
+    const x = checkpoints[i];
+    if (x < x0 - 40 || x > x1 + 40) continue;
+    const y = groundY(x);
+    ctx.fillStyle = '#eee'; ctx.fillRect(x - 1.5, y - 80, 3, 80);
+    const t = performance.now() / 200;
+    ctx.fillStyle = i <= cpIdx ? '#2ecc40' : '#ffd400';
+    ctx.beginPath(); ctx.moveTo(x + 1.5, y - 80);
+    ctx.quadraticCurveTo(x + 18, y - 76 + Math.sin(t + i) * 3, x + 34, y - 70);
+    ctx.quadraticCurveTo(x + 18, y - 62 + Math.sin(t + i + 1) * 3, x + 1.5, y - 58);
+    ctx.fill();
+  }
+  if (x0 < 400) banner(230, 130, 'SALIDA', false);
+  if (FINISH_X > x0 - 100 && FINISH_X < x1 + 100) banner(FINISH_X, 130, 'META', true);
+}
+
+function drawWheel(c, wh) {
+  const [x, y] = c, r = wh.r;
+  ctx.save(); ctx.translate(x, y);
+  ctx.fillStyle = '#151515'; ctx.beginPath(); ctx.arc(0, 0, r, 0, 7); ctx.fill();
+  ctx.rotate(wh.spin);
+  for (let i = 0; i < 18; i++) {
+    ctx.save(); ctx.rotate(i * Math.PI * 2 / 18); ctx.fillRect(-1.6, -r - 1.8, 3.2, 2.6); ctx.restore();
+  }
+  ctx.strokeStyle = '#c9ced4'; ctx.lineWidth = 2.2;
+  ctx.beginPath(); ctx.arc(0, 0, r - 4.5, 0, 7); ctx.stroke();
+  ctx.strokeStyle = 'rgba(215,220,225,0.75)'; ctx.lineWidth = 0.8; ctx.beginPath();
+  for (let i = 0; i < 12; i++) {
+    const a = i * Math.PI / 6;
+    ctx.moveTo(Math.cos(a) * 2.5, Math.sin(a) * 2.5);
+    ctx.lineTo(Math.cos(a + 0.35) * (r - 5), Math.sin(a + 0.35) * (r - 5));
+  }
+  ctx.stroke();
+  ctx.strokeStyle = '#8a8f96'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.arc(0, 0, 6.5, 0, 7); ctx.stroke();
+  ctx.fillStyle = '#6b7077'; ctx.beginPath(); ctx.arc(0, 0, 3, 0, 7); ctx.fill();
+  ctx.restore();
+}
+
+function helmet(h) {
+  const [x, y] = h;
+  ctx.fillStyle = '#e8312b';
+  ctx.beginPath(); ctx.arc(x, y, 9.5, 0, 7); ctx.fill();
+  // mentonera
+  ctx.beginPath(); ctx.moveTo(x + 2, y + 2); ctx.lineTo(x + 13, y + 4); ctx.lineTo(x + 9, y + 10); ctx.lineTo(x, y + 9); ctx.closePath(); ctx.fill();
+  // franja blanca
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(x, y, 6, Math.PI * 0.85, Math.PI * 1.55); ctx.stroke();
+  // visera
+  poly([[x + 1, y - 8.5], [x + 17, y - 7], [x + 9, y - 3.5]], '#fff');
+  // gafas
+  ctx.fillStyle = '#222'; rr(x + 3, y - 3.5, 9, 5.5, 1.5); ctx.fill();
+  ctx.fillStyle = '#6fd0ff'; rr(x + 6, y - 2.5, 5.5, 3.5, 1); ctx.fill();
+}
+function drawRiderBack(p) {
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  // pierna y brazo del otro lado (más oscuros)
+  const o = [2, -1];
+  const add = q => [q[0] + o[0], q[1] + o[1]];
+  limb(add(p.hip), add(p.knee), 8, '#b9bcc6');
+  limb(add(p.knee), add(p.foot), 7, '#161616');
+  limb(add(p.shoulder), add(p.elbow), 6, '#163f9a');
+  limb(add(p.elbow), add(p.hand), 5.5, '#163f9a');
+}
+function drawRiderFront(p) {
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  // torso (camiseta) y pechera
+  limb(p.hip, p.shoulder, 13, '#1e5bd8');
+  limb(mix(p.hip, p.shoulder, 0.35), mix(p.hip, p.shoulder, 0.75), 4, '#ffffff');
+  // cuello
+  limb(p.shoulder, mix(p.shoulder, p.head, 0.6), 6, '#1e5bd8');
+  // pierna
+  limb(p.hip, p.knee, 9.5, '#f4f4f4');
+  const mid = mix(p.knee, p.foot, 0.4);
+  limb(p.knee, mid, 8.5, '#f4f4f4');
+  limb(mid, p.foot, 8.5, '#1b1b1b');
+  limb(p.foot, [p.foot[0] + 6, p.foot[1] + 0.5], 5, '#1b1b1b');
+  ctx.fillStyle = '#ff7a00'; ctx.beginPath(); ctx.arc(p.knee[0], p.knee[1], 3.6, 0, 7); ctx.fill();
+  // brazo
+  limb(p.shoulder, p.elbow, 7, '#1e5bd8');
+  limb(p.elbow, p.hand, 6, '#1e5bd8');
+  ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(p.hand[0], p.hand[1], 3.3, 0, 7); ctx.fill();
+  helmet(p.head);
+}
+
+function drawBike() {
+  const b = bike;
+  ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.a);
+  const [wr, wf] = b.wheels;
+  const R = [wr.ax, wr.ay - wr.comp], F = [wf.ax, wf.ay - wf.comp];
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const p = rider.on ? riderPose(rider.lean) : null;
+  if (p) drawRiderBack(p);
+
+  drawWheel(R, wr); drawWheel(F, wf);
+  // amortiguador trasero
+  limb([-6, -12], mix([-4, 3], R, 0.4), 4.5, '#f2c200');
+  // basculante
+  limb([-4, 3], R, 5, '#2b2b2b');
+  // escape
+  ctx.strokeStyle = '#c9ccd1'; ctx.lineWidth = 3.5;
+  ctx.beginPath(); ctx.moveTo(6, -2); ctx.quadraticCurveTo(-6, -16, -24, -13); ctx.stroke();
+  limb([-24, -13], [-44, -17], 6.5, '#aeb3b9');
+  limb([-44, -17], [-47, -17.5], 3, '#555');
+  // chasis
+  ctx.strokeStyle = '#3b3b3b'; ctx.lineWidth = 3.5;
+  ctx.beginPath(); ctx.moveTo(14, -22); ctx.lineTo(-2, -10); ctx.lineTo(-4, 4);
+  ctx.moveTo(14, -20); ctx.lineTo(7, 7); ctx.lineTo(-4, 5);
+  ctx.moveTo(-4, -10); ctx.lineTo(-30, -16); ctx.stroke();
+  // motor
+  poly([[-10, -6], [8, -9], [10, 6], [-6, 10]], '#4c4f54');
+  ctx.strokeStyle = '#6c7076'; ctx.lineWidth = 1.2; ctx.beginPath();
+  for (let i = 0; i < 4; i++) { ctx.moveTo(-3 + i * 3, -7 - i * 0.4); ctx.lineTo(-1 + i * 3, 2); }
+  ctx.stroke();
+  // guardabarros trasero
+  poly([[-16, -17], [-54, -23], [-52, -18], [-16, -11]], '#ff7a00');
+  // asiento
+  poly([[-34, -19.5], [-2, -21.5], [2, -17], [-34, -15.5]], '#1d1d1d');
+  // placa lateral con número
+  poly([[-31, -15.5], [-14, -15.5], [-17, -3], [-27, -6]], '#fafafa');
+  ctx.fillStyle = '#111'; ctx.font = 'bold 9px system-ui,sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('27', -22, -9.5);
+  // tanque / cubre-radiador
+  poly([[-3, -21], [12, -25.5], [19, -20], [18, -12], [8, -5], [-2, -12]], '#ff7a00');
+  limb([2, -16], [14, -19], 2.5, '#ffffff');
+  // horquilla
+  limb([14, -24], mix([14, -24], F, 0.5), 5, '#d7dbe0');
+  limb(mix([14, -24], F, 0.42), F, 6.5, '#2a2a2a');
+  // guardabarros delantero
+  poly([[F[0] - 7, F[1] - 21], [F[0] + 16, F[1] - 20], [F[0] + 14, F[1] - 16.5], [F[0] - 4, F[1] - 17]], '#ff7a00');
+  // placa delantera
+  poly([[14, -34], [21, -31], [22, -19], [15, -22]], '#fafafa');
+  // manillar
+  limb([15, -27], BAR, 3, '#222');
+
+  if (p) drawRiderFront(p);
+  ctx.restore();
+}
+function drawRagdoll() {
+  ctx.save(); ctx.translate(rider.x, rider.y); ctx.rotate(rider.a);
+  drawRiderBack(RAG_POSE); drawRiderFront(RAG_POSE);
+  ctx.restore();
+}
+function drawParts() {
+  for (const p of parts) {
+    const k = p.life / p.max;
+    ctx.fillStyle = `rgba(${p.col},${(k * 0.55).toFixed(3)})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size * (1 + (1 - k) * 1.6), 0, 7); ctx.fill();
+  }
+}
+
+function fmt(t) {
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return m + ':' + (s < 10 ? '0' : '') + s.toFixed(2);
+}
+function text(str, x, y, size, col, align = 'left', weight = 'bold') {
+  ctx.font = `${weight} ${size}px system-ui,"Segoe UI",sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillText(str, x + 2, y + 2);
+  ctx.fillStyle = col; ctx.fillText(str, x, y);
+}
+function panel(w, h) {
+  ctx.fillStyle = 'rgba(10,15,25,0.72)';
+  rr(W / 2 - w / 2, H / 2 - h / 2, w, h, 18); ctx.fill();
+}
+function drawHUD() {
+  const sc = clamp(Math.min(W, H) / 700, 0.7, 1.2);
+  if (state !== 'menu') {
+    text(fmt(raceTime), 20, 30 * sc, 28 * sc, '#fff');
+    if (best !== null) text('Mejor ' + fmt(best), 20, 60 * sc, 16 * sc, '#ffd84a', 'left', '600');
+    const kmh = Math.round(Math.hypot(bike.vx, bike.vy) * 0.081);
+    text(kmh + ' km/h', W - 20, 30 * sc, 26 * sc, '#fff', 'right');
+    // barra de progreso
+    const bw = Math.min(360, W * 0.4), bx = W / 2 - bw / 2, by = 22 * sc;
+    ctx.fillStyle = 'rgba(0,0,0,0.35)'; rr(bx, by, bw, 8, 4); ctx.fill();
+    const prog = clamp(bike.x / FINISH_X, 0, 1);
+    ctx.fillStyle = '#ff7a00'; rr(bx, by, Math.max(8, bw * prog), 8, 4); ctx.fill();
+    for (let i = 1; i < checkpoints.length; i++) {
+      ctx.fillStyle = i <= cpIdx ? '#2ecc40' : '#fff';
+      ctx.fillRect(bx + bw * checkpoints[i] / FINISH_X - 1, by - 3, 2, 14);
+    }
+    ctx.fillStyle = '#fff'; ctx.fillRect(bx + bw - 2, by - 5, 4, 18);
+  }
+  if (!isTouch && (state === 'play' || state === 'count'))
+    text('↑ gas   ↓ freno   ← → inclinarse   R reaparecer   Enter reiniciar   M sonido   P pausa',
+      20, H - 20, 13, 'rgba(255,255,255,0.85)', 'left', '500');
+
+  // mensajes emergentes
+  for (let i = popups.length - 1; i >= 0; i--) if (popups[i].t > 1.6) popups.splice(i, 1);
+  popups.forEach((p, i) => {
+    ctx.globalAlpha = clamp(1 - (p.t - 1) / 0.6, 0, 1);
+    text(p.text, W / 2, H * 0.24 + i * 40 * sc - p.t * 20, 30 * sc, p.col, 'center', '800');
+    ctx.globalAlpha = 1;
+  });
+
+  if (state === 'count') {
+    const n = Math.ceil(countT);
+    const k = countT - Math.floor(countT);
+    ctx.globalAlpha = clamp(k * 1.5, 0, 1);
+    text(String(n), W / 2, H * 0.4, (90 + (1 - k) * 30) * sc, '#fff', 'center', '900');
+    ctx.globalAlpha = 1;
+  }
+  if (state === 'menu') {
+    panel(Math.min(520, W - 30), 330 * sc);
+    const y0 = H / 2 - 120 * sc;
+    text('MOTOCROSS', W / 2, y0, 58 * sc, '#ff7a00', 'center', '900');
+    text('Llega a la meta lo más rápido posible', W / 2, y0 + 50 * sc, 17 * sc, '#fff', 'center', '500');
+    const lines = isTouch
+      ? ['GAS / FRENO: acelerar y frenar', '◀ ▶: inclinarte atrás / adelante', 'No caigas de cabeza 😉']
+      : ['↑ / W  acelerar        ↓ / S  frenar', '← / A  inclinarte atrás    → / D  adelante', 'R reaparecer · M sonido · P pausa'];
+    lines.forEach((l, i) => text(l, W / 2, y0 + (95 + i * 30) * sc, 16 * sc, '#cfe3ff', 'center', '500'));
+    if (Math.floor(performance.now() / 500) % 2 === 0)
+      text(isTouch ? 'Toca para empezar' : 'Pulsa ESPACIO para empezar', W / 2, y0 + 210 * sc, 20 * sc, '#ffd84a', 'center', '800');
+  }
+  if (state === 'pause') {
+    panel(320, 140);
+    text('PAUSA', W / 2, H / 2 - 20, 40, '#fff', 'center', '900');
+    text('P o ESPACIO para seguir', W / 2, H / 2 + 28, 16, '#cfe3ff', 'center', '500');
+  }
+  if (state === 'finish') {
+    panel(Math.min(460, W - 30), 250 * sc);
+    const y0 = H / 2 - 85 * sc;
+    text('¡META!', W / 2, y0, 52 * sc, '#ffd84a', 'center', '900');
+    text('Tiempo: ' + fmt(raceTime), W / 2, y0 + 60 * sc, 26 * sc, '#fff', 'center', '700');
+    if (newRecord) text('¡Nuevo récord!', W / 2, y0 + 98 * sc, 20 * sc, '#7cf', 'center', '800');
+    else if (best !== null) text('Mejor: ' + fmt(best), W / 2, y0 + 98 * sc, 18 * sc, '#cfe3ff', 'center', '600');
+    if (Math.floor(performance.now() / 500) % 2 === 0)
+      text(isTouch ? 'Toca para correr otra vez' : 'ESPACIO para correr otra vez', W / 2, y0 + 150 * sc, 18 * sc, '#ff9a3c', 'center', '800');
+  }
+}
+
+function render() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawBackground();
+  const z = cam.z;
+  const sx = (Math.random() - 0.5) * shake, sy = (Math.random() - 0.5) * shake;
+  ctx.setTransform(DPR * z, 0, 0, DPR * z, DPR * (W / 2 - cam.x * z + sx), DPR * (H / 2 - cam.y * z + sy));
+  const x0 = cam.x - W / 2 / z - 20, x1 = cam.x + W / 2 / z + 20, yb = cam.y + H / 2 / z + 40;
+  drawTerrain(x0, x1, yb);
+  drawDecor(x0, x1);
+  drawParts();
+  drawBike();
+  if (!rider.on) drawRagdoll();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawHUD();
+}
+
+/* =====================================================================
+   BUCLE PRINCIPAL
+   ===================================================================== */
+const DT = 1 / 240;
+let last = performance.now(), acc = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (W !== innerWidth || H !== innerHeight) resize();
+  let d = (now - last) / 1000; last = now;
+  if (d > 0.1) d = 0.1;
+  if (state === 'count') {
+    countT -= d;
+    if (countT <= 0) { state = 'play'; popup('¡YA!', '#2ecc40'); }
+  }
+  if (state !== 'pause') {
+    acc += d;
+    while (acc >= DT) { step(DT); acc -= DT; }
+    updateParts(d);
+    for (const p of popups) p.t += d;
+  }
+  shake *= Math.pow(0.02, d);
+  updateCamera(d, false);
+  updateAudio(d, lastInput);
+  render();
+}
+resetRace();
+updateCamera(0, true);
+requestAnimationFrame(frame);
+
+// para depurar desde la consola
+window.MX = { bike, rider, checkpoints, FINISH_X, keys, get state() { return state; }, set state(v) { state = v; }, startRace, step, groundY, snapCam: () => updateCamera(0, true), set zoom(v) { zoomMul = v; },
+  get cpIdx() { return cpIdx; }, get raceTime() { return raceTime; } };
+})();
+</script>
+</body>
+</html>
